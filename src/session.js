@@ -36,6 +36,7 @@ class Session {
     this.name = null
     this.cpe = false
     this.wide = false // ExtendedBlocks: id блоков по 2 байта
+    this.map = bridge.stateMap // таблица блоков этого клиента
     this.extWanted = -1
     this.exts = new Map() // имя расширения -> согласованная версия
     this.bot = null
@@ -78,7 +79,12 @@ class Session {
   send (b) { if (!this.sock.destroyed) this.sock.write(b) }
 
   /** id из таблицы -> id, который понимает этот клиент. */
-  wire (id) { return this.wide ? id : this.br.stateMap.low[id] }
+  wire (id) { return this.wide ? id : this.map.low[id] }
+
+  itemId (name) {
+    const b = this.br.mcData.blocksByName[name]
+    return b ? this.map[b.defaultState] : this.map.names.get(name)
+  }
 
   setBlock (x, y, z, id) { this.send(P.setBlock(x, y, z, this.wire(id), this.wide)) }
 
@@ -165,6 +171,8 @@ class Session {
   /* --- подключение бота к Paper --- */
   start () {
     this.wide = this.exts.has('ExtendedBlocks') && this.exts.has('BlockDefinitions') && this.exts.has('CustomBlocks')
+    // без своих блоков (оригинальный клиент) - только 0..49
+    if (!(this.exts.has('CustomBlocks') && this.exts.has('BlockDefinitions'))) this.map = this.br.stateMap.classic
     console.log(`[${this.name}] classic connected, cpe=${this.cpe}, mppass=${this.mppassLabel || 'none'}, расширения клиента: ${[...this.exts.keys()].join(', ') || 'нет'}`)
     const bot = this.bot = this.br.createBot({
       host: CFG.mcHost, port: CFG.mcPort, username: this.name, auth: 'offline',
@@ -209,7 +217,7 @@ class Session {
     const bot = this.bot
     this.loading = true
     for (const cid of this.ents.values()) this.send(P.despawn(cid))
-    const raw = buildLevelRaw(bot.world, this.origin, this.br.stateMap)
+    const raw = buildLevelRaw(bot.world, this.origin, this.map)
     this.grid = raw
     const parts = await Promise.all(encodeLevel(raw, id => this.wire(id), this.wide).map(b => gzip(b)))
     this.send(P.levelInit())
@@ -240,7 +248,7 @@ class Session {
 
   /** CPE CustomBlocks + BlockDefinitions: рассылаем определения блоков из .cw; Paper отдаёт только id. */
   sendBlockDefs () {
-    const defs = this.br.stateMap.defs
+    const defs = this.map.defs
     if (!defs?.size || !this.exts.has('CustomBlocks') || !this.exts.has('BlockDefinitions')) return
     this.send(CPE.customBlocksLevel(1))
     const ext = this.exts.has('BlockDefinitionsExt'); const xt = this.exts.has('ExtendedTextures')
@@ -351,7 +359,7 @@ class Session {
     this.fresh.delete(key)
     const [cx, cz] = key.split(',').map(Number)
     while (this.blockQueue.length) this.flushBlocks() // старые изменения уходят раньше новых
-    const changes = diffColumn(this.bot.world, this.origin, this.br.stateMap, this.grid, cx, cz)
+    const changes = diffColumn(this.bot.world, this.origin, this.map, this.grid, cx, cz)
     if (!changes.length) return
     if (this.exts.has('BulkBlockUpdate')) {
       for (let i = 0; i < changes.length; i += 256) this.send(CPE.bulkBlockUpdate(changes.slice(i, i + 256).map(c => ({ ...c, block: this.wire(c.block) })), this.wide))
@@ -425,9 +433,9 @@ class Session {
       const p = newB.position
       const x = p.x - this.origin.x; const y = p.y - this.origin.y; const z = p.z - this.origin.z
       if (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) return
-      const id = this.br.stateMap[newB.stateId]
+      const id = this.map[newB.stateId]
       this.grid[(y * SZ + z) * SX + x] = id
-      if (oldB && this.br.stateMap[oldB.stateId] === id) return
+      if (oldB && this.map[oldB.stateId] === id) return
       this.queueBlock(x, y, z, id)
     })
     bot.on('forcedMove', () => {
@@ -468,7 +476,7 @@ class Session {
     if (!this.grid) return y
     const gx = Math.floor(x); const gz = Math.floor(z)
     const cy = Math.floor(y)
-    const solid = this.br.stateMap.solid
+    const solid = this.map.solid
     const free = id => !solid[id]
     const at = yy => (gx < 0 || gz < 0 || gx >= SX || gz >= SZ || yy < 0 || yy >= SY) ? 0 : this.grid[(yy * SZ + gz) * SX + gx]
     const feetOk = yy => { const id = at(yy); return free(id) || (solid[id] === 2 && yy === cy && y - cy >= 0.49) }
@@ -654,7 +662,7 @@ class Session {
     let hide = this.invShown
     if (force) { // сначала прячем вообще все блоки
       hide = new Set(Array.from({ length: 65 }, (_, n) => n + 1))
-      for (const id of this.br.stateMap.defs?.keys() || []) if (this.wide || id < 256) hide.add(id)
+      for (const id of this.map.defs?.keys() || []) if (this.wide || id < 256) hide.add(id)
     }
     for (const id of hide) this.send(CPE.inventoryOrder(id, 0, this.wide))
     ids.forEach((id, n) => this.send(CPE.inventoryOrder(id, n + 1, this.wide)))
@@ -724,7 +732,7 @@ class Session {
       if (height >= 8 && height <= SY - 16) next.y = old.y // по высоте не двигаем без нужды: меньше изменений
 
       while (this.blockQueue.length) this.flushBlocks()
-      const grid = buildLevelRaw(this.bot.world, next, this.br.stateMap)
+      const grid = buildLevelRaw(this.bot.world, next, this.map)
       const out = []; let batch = []; let count = 0
       const flush = () => { if (batch.length) out.push(CPE.bulkBlockUpdate(batch, this.wide)); batch = [] }
       for (let i = 0; i < grid.length; i++) {
@@ -813,14 +821,14 @@ class Session {
     if (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) return
     if (mode === 1 && Date.now() - (this.usedAt || 0) < 500) { // это был клик по двери, а не установка
       const real = this.bot.blockAt(new Vec3(this.origin.x + x, this.origin.y + y, this.origin.z + z))
-      if (real) this.setBlock(x, y, z, this.br.stateMap[real.stateId])
+      if (real) this.setBlock(x, y, z, this.map[real.stateId])
       return
     }
     let seq = 0
     if (mode === 0) {
       const at = new Vec3(this.origin.x + x, this.origin.y + y, this.origin.z + z)
       if (this.digging?.pos.equals(at)) { // повторный клик: копание не начинаем заново
-        this.setBlock(x, y, z, this.br.stateMap[this.bot.blockAt(at).stateId])
+        this.setBlock(x, y, z, this.map[this.bot.blockAt(at).stateId])
         return
       }
       seq = ++this.digSeq
@@ -838,7 +846,7 @@ class Session {
         }
       } catch (e) { console.error(`[${this.name}] ${mode === 0 ? 'ломание' : 'установка'}:`, e.stack || e.message) } // ниже вернём реальный блок
       const real = this.bot.blockAt(pos)
-      if (real) this.setBlock(x, y, z, this.br.stateMap[real.stateId])
+      if (real) this.setBlock(x, y, z, this.map[real.stateId])
     }).catch(() => {})
   }
 
@@ -865,7 +873,7 @@ class Session {
     }
     const show = () => {
       const o = this.origin
-      this.setBlock(pos.x - o.x, pos.y - o.y, pos.z - o.z, this.br.stateMap[b.stateId])
+      this.setBlock(pos.x - o.x, pos.y - o.y, pos.z - o.z, this.map[b.stateId])
     }
     if (time > 0) {
       show() // клиент уже убрал блок: возвращаем, пока сервер не сломал
@@ -918,7 +926,7 @@ class Session {
     const slot = this.hotbarSlotFor(type)
     if (slot < 0) {
       const have = Array.from({ length: 9 }, (_, i) => this.bot.inventory.slots[36 + i]).map(it => it ? `${it.name}=${this.wire(this.itemClassic(it))}` : '-')
-      throw new Error(`no item: клиент ставит id ${type} (${this.br.stateMap.defs?.get(type)?.Name || '?'}), хотбар: ${have.join(' | ')}`)
+      throw new Error(`no item: клиент ставит id ${type} (${this.map.defs?.get(type)?.Name || '?'}), хотбар: ${have.join(' | ')}`)
     }
     this.bot.setQuickBarSlot(slot)
     for (const f of [new Vec3(0, -1, 0), new Vec3(0, 1, 0), new Vec3(-1, 0, 0), new Vec3(1, 0, 0), new Vec3(0, 0, -1), new Vec3(0, 0, 1)]) {
@@ -931,7 +939,7 @@ class Session {
   /* --- хотбар (9 слотов, CPE SetHotbar) --- */
   itemClassic (item) {
     if (!item) return 0
-    const id = this.br.itemId(item.name) //                  не блок -> стекло
+    const id = this.itemId(item.name) //                  не блок -> стекло
     return id === undefined || id === 0 ? GLASS : id
   }
 
@@ -943,7 +951,7 @@ class Session {
     const exact = order.find(i => slots[36 + i] && id(i) === type)
     if (exact !== undefined) return exact
     // ClassiCube сам поворачивает брёвна и т.п. и присылает другой id того же блока (-UD, -NS, Top...)
-    const family = n => { const d = this.br.stateMap.defs?.get(n); return d?.Name ? parseName(d.Name).base : null }
+    const family = n => { const d = this.map.defs?.get(n); return d?.Name ? parseName(d.Name).base : null }
     const want = family(type)
     const same = want && order.find(i => slots[36 + i] && family(id(i)) === want)
     return typeof same === 'number' ? same : -1
@@ -980,7 +988,12 @@ class Session {
   /* --- чат Paper -> Classic --- */
   sendChat (text) {
     const clean = ruToLatin(String(text).replace(/§./g, '')).replace(/[^\x20-\x7e]/g, '?')
-    for (let i = 0; i < clean.length; i += 64) this.send(P.message(clean.slice(i, i + 64)))
+    for (let i = 0; i < clean.length; i += 64) {
+      let part = clean.slice(i, i + 64)
+      // оригинальный клиент падает на "&" без цвета и на коде цвета в конце строки
+      if (!this.cpe) part = part.replace(/&(?![0-9a-f])/g, '%').replace(/(&[0-9a-f]|&|\s)+$/, '')
+      if (part) this.send(P.message(part))
+    }
   }
 }
 

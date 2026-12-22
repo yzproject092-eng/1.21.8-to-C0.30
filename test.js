@@ -39,6 +39,8 @@ Object.assign(fake, {
   placeBlock: async (r, f) => calls.push(['place', r.position.toString(), f.toString()]),
   setQuickBarSlot: i => calls.push(['slot', i]),
   chat: m => calls.push(['chat', m]),
+  _client: Object.assign(new EventEmitter(), { write: (n, p) => calls.push([n, p.status]) }),
+  registry: require('prismarine-registry')('1.21.8'),
   end() {}
 })
 fake.inventory.slots[36] = { name: 'cobblestone' }
@@ -54,7 +56,7 @@ srv.on('listening', () => {
   let buf = Buffer.alloc(0), sentExt = false
   const got = { ops: [], hotbar: [], chunks: [], msgs: [], tp: [] }
   s.write(Buffer.concat([Buffer.from([0, 7]), str64('Tester'), str64('(none)'), Buffer.from([0x42])]))
-  const SIZES = { 0x00: 131, 0x01: 1, 0x02: 1, 0x03: 1028, 0x04: 7, 0x06: 8, 0x07: 74, 0x08: 10, 0x0c: 2, 0x0d: 66, 0x0e: 65, 0x10: 67, 0x11: 69, 0x2d: 3 }
+  const SIZES = { 0x00: 131, 0x01: 1, 0x02: 1, 0x03: 1028, 0x04: 7, 0x06: 8, 0x07: 74, 0x08: 10, 0x0c: 2, 0x0d: 66, 0x0e: 65, 0x10: 67, 0x11: 69, 0x2d: 3, 0x13: 2, 0x23: 80 }
   let extCount = 0, extSeen = 0
   s.on('data', d => {
     buf = Buffer.concat([buf, d])
@@ -63,7 +65,7 @@ srv.on('listening', () => {
       got.ops.push(p[0])
       if (p[0] === 0x10) extCount = p.readInt16BE(65)
       if (p[0] === 0x11) { extSeen++; if (extSeen === extCount && !sentExt) { sentExt = true
-        s.write(Buffer.concat([Buffer.from([0x10]), str64('ClassiCube'), Buffer.from([0, 1]), Buffer.from([0x11]), str64('SetHotbar'), Buffer.from([0, 0, 0, 1])])) } }
+        s.write(Buffer.concat([Buffer.from([0x10]), str64('ClassiCube'), Buffer.from([0, 3]), ...['SetHotbar', 'CustomBlocks', 'BlockDefinitions'].flatMap(n => [Buffer.from([0x11]), str64(n), Buffer.from([0, 0, 0, 1])])])) } }
       if (p[0] === 0x03) got.chunks.push(p.subarray(3, 3 + p.readInt16BE(1)))
       if (p[0] === 0x2d) got.hotbar.push([p[1], p[2]])
       if (p[0] === 0x08 && p[1] === 255) got.tp.push(p.readInt16BE(4) / 32 - 51 / 32)

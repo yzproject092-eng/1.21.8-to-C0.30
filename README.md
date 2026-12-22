@@ -38,7 +38,13 @@ Play on a Paper 1.21.8 server using **ClassiCube**.
 - Optional bridge password
 - Built-in texture pack hosting
 
-Many features depend on CPE extensions, so use an up-to-date ClassiCube client.
+Many features depend on CPE extensions, so an up-to-date ClassiCube client is recommended.
+
+### Original c0.28–c0.30 clients (no CPE)
+
+Protocol 7 clients without CPE can join. They see only the 50 original blocks (IDs 0–49), so other blocks are replaced with the closest match. There is no hotbar sync, inventory menu, opening doors, attacking, mobs or HUD. You can place only blocks that are in your server hotbar.
+
+If the client is kicked with `Invalid Mppass`, set `MPPASS_VERIFY=0` (this disables nickname verification).
 
 ### Limitations
 
@@ -52,7 +58,8 @@ Many features depend on CPE extensions, so use an up-to-date ClassiCube client.
 - Node.js
 - A Paper 1.21.8 server with `online-mode=false`
 - ClassiCube
-- In the project root: a `.cw` file (block definitions), `terrain.png` (color matching) and `default.zip` (texture pack)
+- A `.cw` file (block definitions) and `default.zip` (texture pack) in the project root
+- `src/terrain.png` (color matching)
 
 ## Installation
 
@@ -140,11 +147,11 @@ Then connect with ClassiCube to the bridge address and `LISTEN_PORT`. Put the pa
 | `TEXTURE_URL` | auto | Public texture pack URL (max 128 characters) |
 | `TEXTURE_FILE` | `default.zip` | Texture pack file |
 | `BLOCKDEFS` | first `.cw` | Block definitions file |
-| `TERRAIN` | `terrain.png` | Atlas used for color matching |
+| `TERRAIN` | `src/terrain.png` | Atlas used for color matching |
 | `STAIRS` | full block | `slab` draws stairs as slabs |
 | `MAP_REPORT` | empty | Any value writes `blockmap-report.txt` |
 
-Manual block replacements go in `blocklist.txt`, one per line: `name = id` or `name[facing=north] = id`.
+Manual block replacements go in `src/blocklist.txt`, one per line: `name = id` or `name[facing=north] = id`.
 
 ## Chat commands
 

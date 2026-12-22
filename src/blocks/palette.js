@@ -375,9 +375,43 @@ function buildStateMap (mcData) {
   map.low = low
   map.solid = solid
   addCustom(mcData, map)
+  map.classic = classicMap(map)
   console.log(`[blocks] ${CW_FILE}: определений ${all.length}; блоки: ${Object.entries(how).map(([k, v]) => `${k} ${v}`).join(', ')}`)
   if (process.env.MAP_REPORT) fs.writeFileSync(path.join(ROOT, 'blockmap-report.txt'), report.join('\n') + '\n')
   return map
+
+  /* ---- клиенты без CPE (оригинальные c0.28-c0.30): знают только блоки 0..49 ---- */
+  function classicMap (full) {
+    // официальные замены CPE CustomBlocks для 50..65 (верёвка -> воздух, чтобы не мешала)
+    const CPE_FALLBACK = [44, 0, 12, 0, 10, 33, 25, 3, 29, 28, 20, 42, 49, 36, 5, 1]
+    const cubes = all.filter(e => e.id <= 49 && e.cls === 'cube' && e.d.CollideType === 2 && e.id !== 7 && e.id !== 46)
+    const cache = new Map()
+    const down = id => {
+      if (id <= 49) return id
+      if (id <= 65) return CPE_FALLBACK[id - 50]
+      if (cache.has(id)) return cache.get(id)
+      const d = full.defs.get(id)
+      const box = boxOf(d)
+      let out
+      if (d.CollideType === 1) out = /lava/i.test(d.Name) ? 11 : 9
+      else if (d.Shape === 0) out = /sapling/i.test(d.Name) ? 6 : /mushroom|fungus/i.test(d.Name) ? 39 : 37
+      else if (d.CollideType !== 2 || box[4] - box[1] <= 0.25) out = 0
+      else if (box[4] <= 0.5 && shapeClass([box]) === 'bottom') out = 44
+      else out = nearest(colorOf({ id, d }), cubes)?.id ?? 1
+      cache.set(id, out)
+      return out
+    }
+    const out = full.map(down)
+    for (const b of mcData.blocksArray) {
+      if (!/_(door|trapdoor|fence_gate)$/.test(b.name)) continue
+      for (let s = b.minStateId; s <= b.maxStateId; s++) if (stateProps(b, s).open === 'true') out[s] = 0 // открытое не должно мешать пройти
+    }
+    out.names = new Map([...full.names].map(([n, id]) => [n, mcData.blocksByName[n] || id <= 49 ? down(id) : GLASS])) // предмет -> стекло
+    out.low = full.low
+    out.solid = full.solid
+    out.defs = full.defs
+    return out
+  }
 }
 
 /* ---- свои блоки: копии определений из .cw в свободных id, с другой формой/коллизией ---- */
