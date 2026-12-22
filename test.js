@@ -1,8 +1,8 @@
-const net = require('net'), zlib = require('zlib'), EventEmitter = require('events')
+const net = require('net'), zlib = require('zlib'), crypto = require('crypto'), EventEmitter = require('events')
 const { Vec3 } = require('vec3')
 const mcData = require('minecraft-data')('1.21.8')
 const Chunk = require('prismarine-chunk')('1.21.8')
-const { startBridge, buildStateMap, pushOut, ruToLatin, latinToRu, SX, SY, SZ } = require('./bridge')
+const { startBridge, buildStateMap, pushOut, ruToLatin, latinToRu, calcMppass, mppassMatches, isMppassNone, parseHeartbeat, SX, SY, SZ } = require('./bridge')
 const smap = buildStateMap(mcData)
 
 const sid = n => mcData.blocksByName[n].defaultState
@@ -45,7 +45,7 @@ fake.inventory.slots[36] = { name: 'cobblestone' }
 fake.inventory.slots[37] = { name: 'diamond_sword' }
 fake.inventory.slots[38] = { name: 'oak_planks' }
 
-const srv = startBridge({ port: 0, createBot: () => { setTimeout(() => fake.emit('spawn'), 20); return fake } })
+const srv = startBridge({ port: 0, heartbeat: false, createBot: () => { setTimeout(() => fake.emit('spawn'), 20); return fake } })
 const str64 = s => Buffer.from(s.padEnd(64, ' '), 'latin1')
 const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.exitCode = 1 }
 
@@ -186,4 +186,22 @@ function finish(got, s) {
   okr(latinToRu('Privet, mir! Shchuka') === 'Привет, мир! Щука', 'latinToRu: ' + latinToRu('Privet, mir! Shchuka'))
   okr(latinToRu(ruToLatin('съешь же ещё этих мягких французских булок')) === 'съешь же ещё этих мягких французских булок', 'круг ru -> лат -> ru')
   okr(latinToRu('&aprivet &c!') === '&aпривет &c!', 'цветовые коды &a/&c сохраняются: ' + latinToRu('&aprivet &c!'))
+}
+
+// ---- MPPass / heartbeat ----
+{
+  const okm = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.exitCode = 1 }
+  const salt = 's3cretSalt+'
+  const mppass = crypto.createHash('md5').update(salt + 'Tester').digest('hex')
+  okm(mppass === 'c86d5cda97c6676d0dbac4f7890eb1d3', 'mppass = md5(salt + ник)')
+  okm(calcMppass(salt, 'Tester') === mppass, 'calcMppass совпадает с MD5')
+  okm(mppassMatches(salt, 'Tester', mppass), 'mppass принят')
+  okm(mppassMatches(salt, 'Tester', mppass.toUpperCase()), 'mppass регистронезависим')
+  okm(!mppassMatches(salt, 'Tester', calcMppass(salt, 'Other')), 'чужой mppass отклонён')
+  okm(!mppassMatches(salt, 'Tester', 'none'), 'mppass none не считается подписью')
+  okm(isMppassNone('none') && isMppassNone('(none)') && isMppassNone(''), 'mppass None/(none)/пусто распознаются')
+  const beat = parseHeartbeat('https://www.classicube.net/server/play/abf74d16ae6df453f47265d8b47a3e1b/')
+  okm(beat.ok && beat.hash === 'abf74d16ae6df453f47265d8b47a3e1b', 'heartbeat: разобран URL сервера')
+  const bad = parseHeartbeat('{"errors":[["Invalid salt."]],"response":"","status":"fail"}')
+  okm(!bad.ok && /Invalid salt/.test(bad.error), 'heartbeat: разобрана ошибка трекера')
 }
