@@ -320,14 +320,13 @@ class Session {
     return `${bar(hp, '&c')} &f${hp} hp ${bar(food, '&6')} &f${food} eat`
   }
 
+  /** HP и еда рисуются в HUD справа сверху; здесь только .status в чат и очистка надписи над хотбаром. */
   sendStatus (force, chat) {
     if (!this.ready || !this.bot) return
-    if (!chat && Date.now() < (this.actionUntil || 0)) return // не затираем actionbar сервера
-    const t = this.statusText()
-    if (!force && t === this.lastStatus) return
-    this.lastStatus = t
-    if (this.exts.has('MessageTypes')) this.send(CPE.message(t, 100))
-    else if (chat) this.sendChat(t)
+    if (chat) return this.sendChat(this.statusText())
+    if (this.lastStatus !== null || Date.now() < (this.actionUntil || 0)) return
+    this.lastStatus = '' // временная надпись отжила своё - стираем
+    if (this.exts.has('MessageTypes')) this.send(CPE.message('', 100))
   }
 
   /* --- погода (CPE EnvWeatherType): дождь/гроза -> дождь --- */
@@ -717,7 +716,7 @@ class Session {
     this.held = null
     if (!this.ready || !this.bot || this.hotIndex > 8) return
     this.bot.setQuickBarSlot(this.hotIndex)
-    this.sendChat(`&7[slot ${this.hotIndex + 1}] &f${this.bot.inventory.slots[36 + this.hotIndex]?.name || 'pusto'}`)
+    this.sendChat(this.slotText(this.hotIndex))
   }
 
   /** Блок в руке изменился: берём тот же на сервере, при выборе из меню B перекладываем предмет. */
@@ -782,17 +781,23 @@ class Session {
     for (const line of lines) this.sendChat(line)
   }
 
+  /** "[slot 3] cobblestone x64" */
+  slotText (i) {
+    const item = this.bot?.inventory?.slots[36 + i]
+    return `&7[slot ${i + 1}] &f${item ? `${item.name} x${item.count}` : 'pusto'}`
+  }
+
   /** Выбрать слот Paper из Classic-чата: !slot 1..9. */
   selectSlot (n) {
     if (!(n >= 0 && n < 9) || !this.bot) return false
     try { this.bot.setQuickBarSlot(n) } catch { return false }
-    this.sendChat(`&aSlot ${n + 1}: ${this.bot.inventory.slots[36 + n]?.name || 'pusto'}`)
+    this.sendChat(this.slotText(n))
     return true
   }
 
   showSlot () {
     const i = this.bot?.quickBarSlot ?? 0
-    this.sendChat(`&eSlot ${i + 1}: ${this.bot?.inventory?.slots[36 + i]?.name || 'pusto'}`)
+    this.sendChat(this.slotText(i))
   }
 
   /* --- Classic -> Paper --- */
