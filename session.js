@@ -853,11 +853,16 @@ class Session {
       tp.writeInt16BE((old.y - next.y) * 32, 5)
       tp.writeInt16BE((old.z - next.z) * 32, 7)
       this.pingId = ((this.pingId || 0) + 1) & 0xffff
-      const answered = new Promise(resolve => { this.pong = resolve; setTimeout(resolve, 8000) })
+      const answered = new Promise(resolve => { const done = () => { this.prevOrigin = null; this.pong = null; clearTimeout(timer); resolve() }
+        const timer = setTimeout(done, 8000)
+        this.pong = done
+      })
       out.push(tp, CPE.twoWayPing(this.pingId))
 
+      this.prevOrigin = old
       this.origin = next
       this.grid = grid
+      this.fresh.clear() // всё загруженное уже в grid, иначе holdTick дёрнет игрока
       this.lastY = this.bot.entity.position.y
       this.send(Buffer.concat(out))
       for (const cid of this.ents.values()) this.send(P.despawn(cid))
@@ -871,6 +876,7 @@ class Session {
     } catch (e) {
       console.error('shift', e)
     } finally {
+      this.prevOrigin = null
       this.lastReload = Date.now()
       this.shifting = false
       this.loading = false
@@ -893,11 +899,11 @@ class Session {
   }
 
   onMove (p) {
-    if (!this.ready || this.loading) return
+    if (!this.ready || (this.loading && !this.shifting)) return // при сдвиге окна позицию берём
     if (this.exts.has('HeldBlock')) this.onHeld(this.wide ? p.readUInt16BE(1) : p[1])
     if (this.hold && Date.now() - this.hold.since < 10000) return // пока держим, позицию клиента не берём
     if (this.hold && Date.now() - this.lastPacket > 2500) return
-    const o = this.origin; const e = this.bot.entity
+    const o = this.prevOrigin || this.origin; const e = this.bot.entity // до pong клиент в старых координатах
     const w = this.wide ? 1 : 0 // при ExtendedBlocks поле id игрока занимает 2 байта
     const x = o.x + p.readInt16BE(2 + w) / 32
     const y = o.y + p.readInt16BE(4 + w) / 32 - EYE
