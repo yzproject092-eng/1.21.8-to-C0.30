@@ -238,6 +238,7 @@ class Session {
       }
     })
     this.send(P.levelDone())
+    this.seen = null // после загрузки уровня клиент может сбросить хотбар: это не выброс
     const e = bot.entity
     const px = e.position.x - this.origin.x; const pz = e.position.z - this.origin.z
     const py = this.unstick(px, e.position.y - this.origin.y, pz)
@@ -720,7 +721,8 @@ class Session {
   onNotify (p) {
     if (p.readUInt16BE(1) !== 8) return
     const value = p.readUInt16BE(3)
-    if (value >> 8) return // второй хотбар ClassiCube в Paper не отражаем
+    this.altBar = !!(value >> 8)
+    if (this.altBar) return // второй хотбар ClassiCube в Paper не отражаем
     this.hotIndex = value & 255
     this.held = null
     if (!this.ready || !this.bot || this.hotIndex > 8) return
@@ -730,8 +732,14 @@ class Session {
 
   /** Блок в руке изменился: берём тот же на сервере, при выборе из меню B перекладываем предмет. */
   onHeld (type) {
-    if (type === this.held || this.swapping) return
     const i = this.hotIndex
+    // G (DropBlock) пакета не шлёт: клиент просто очищает свой слот, и блок в руке становится 0.
+    // Выброс = в том же слоте был предмет, стал воздух, хотя сервер воздух туда не отправлял.
+    const before = this.seen
+    this.seen = { slot: i, type }
+    if (!type && before?.type && before.slot === i && this.hotbar[i] && !this.altBar && !this.swapping &&
+        this.exts.has('NotifyAction') && this.exts.has('SetHotbar')) return items.dropOne(this, i)
+    if (type === this.held || this.swapping) return
     if (Date.now() - (this.hotSentAt[i] || 0) < 1000) return // ещё летит наш SetHotbar
     this.held = type
     const slots = this.bot.inventory.slots

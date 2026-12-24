@@ -82,6 +82,14 @@ function swapOffhand (s, args) {
   })
 }
 
+/** G в ClassiCube: выкинуть один предмет из слота, как Q в Minecraft. */
+function dropOne (s, n) {
+  queue(s, 'drop', async () => {
+    if (!s.bot.inventory.slots[36 + n]) return
+    await s.bot.clickWindow(36 + n, 0, 4) // режим 4, кнопка 0: выбросить 1 штуку
+  }) // queue потом заново шлёт хотбар, и предмет возвращается в руку клиента
+}
+
 /** Надеть броню из выбранного слота. false = в руке не броня. */
 function wearHeld (s) {
   const n = s.exts.has('NotifyAction') && s.hotIndex <= 8 ? s.hotIndex : s.bot.quickBarSlot ?? 0
@@ -101,4 +109,4 @@ function wearHeld (s) {
   return true
 }
 
-module.exports = { describe, craft, swapOffhand, wearHeld, armorPlace, OFFHAND }
+module.exports = { dropOne, describe, craft, swapOffhand, wearHeld, armorPlace, OFFHAND }
