@@ -78,11 +78,28 @@ function httpGetText (url, timeout = 15000) {
   })
 }
 
+/** Имя ядра и версия из server list ping, например "Paper 1.21.8" или "Purpur 1.21.8". */
+async function pingSoftware (host = CFG.mcHost, port = CFG.mcPort, timeout = 5000) {
+  let timer
+  try {
+    const r = await Promise.race([
+      require('minecraft-protocol').ping({ host, port, closeTimeout: timeout }),
+      new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('ping timeout')), timeout) })
+    ])
+    return String(r?.version?.name || '').replace(/§./g, '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 64)
+  } catch {
+    return '' // Paper ещё не запущен или не отвечает
+  } finally { clearTimeout(timer) }
+}
+
 class Heartbeat {
   constructor (br, opts = {}) {
     this.br = br
     this.name = String(opts.name || CFG.serverName).slice(0, 64)
-    this.software = String(opts.software || CFG.software).slice(0, 64)
+    // явно заданное имя (opts или SOFTWARE) важнее; иначе спрашиваем у сервера
+    const fixed = opts.software || process.env.SOFTWARE
+    this.software = String(fixed || CFG.software).slice(0, 64)
+    this.ping = fixed ? null : opts.ping || pingSoftware
     this.port = opts.port || CFG.heartbeatPort || CFG.listenPort
     this.max = opts.max || CFG.maxPlayers
     this.public = opts.public ?? CFG.heartbeatPublic
@@ -110,6 +127,14 @@ class Heartbeat {
 
   async beat () {
     if (this.stopped) return
+    if (this.ping) {
+      const core = await this.ping()
+      if (core && core !== this.software) {
+        this.software = core
+        console.log(`[heartbeat] ядро сервера: ${core}`)
+      }
+      if (this.stopped) return
+    }
     const u = new URL(this.url)
     u.search = heartbeatQuery({
       name: this.name, port: this.port, users: this.br.sessions?.size || 0,
@@ -139,5 +164,5 @@ class Heartbeat {
 
 module.exports = {
   calcMppass, isMppassNone, mppassMatches, heartbeatQuery,
-  parseHeartbeat, httpGetText, Heartbeat
+  parseHeartbeat, httpGetText, pingSoftware, Heartbeat
 }

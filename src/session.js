@@ -8,14 +8,15 @@ const { SX, SY, SZ, EYE, C2S, P, readStr, yawByte } = require('./protocol')
 const CPE = require('./cpe')
 const { Hud } = require('./hud')
 const { Fx, velocityPacket } = require('./fx')
-const { computeOrigin, buildLevelRaw, encodeLevel, diffColumn } = require('./world')
+const { computeOrigin, buildLevelRaw, encodeLevel, diffColumn, diffAround } = require('./world')
 const { GLASS, parseName } = require('./blocks/palette')
-const { MOBS, MAX_MOBS_ID, HOSTILE } = require('./mobs')
+const { MOBS, MAX_MOBS_ID, HOSTILE, objectOf, MAX_OBJECTS } = require('./mobs')
 const { ruToLatin } = require('./text/ru')
 const { pushOut } = require('./physics')
 const { reasonText } = require('./reason')
 const { isMppassNone, mppassMatches } = require('./heartbeat')
 const { handleChat } = require('./commands')
+const items = require('./items')
 
 const gzip = promisify(zlib.gzip)
 
@@ -57,7 +58,10 @@ class Session {
     this.lastY = 0
     this.work = Promise.resolve() // очередь действий с блоками
     this.ents = new Map() // entity.id -> classic id
-    this.lastEnt = new Map()
+    this.motion = new Map() // entity.id -> отрезок плавного движения
+    this.objects = new Set() // entity.id предметов и снарядов
+    this.moveTimer = null
+    this.peakY = null // высшая точка с последнего касания земли
     this.tab = new Map() //   username -> {id, text} (ExtPlayerList)
     this.lastStatus = ''
     this.weather = -1
@@ -103,6 +107,7 @@ class Session {
     clearTimeout(this.blockTimer)
     clearInterval(this.chunkTimer)
     clearInterval(this.holdTimer)
+    clearInterval(this.moveTimer)
     this.hud?.stop()
     this.fx?.stop()
     try { this.bot?.end() } catch {}
@@ -200,6 +205,9 @@ class Session {
 
   async onSpawn () {
     const bot = this.bot
+    // physicsEnabled=false: плавный lookAt (activateBlock, крафт на верстаке) может не завершиться
+    const lookAt = bot.lookAt
+    if (lookAt) bot.lookAt = point => lookAt(point, true)
     await Promise.race([bot.waitForChunksToLoad(), new Promise(r => setTimeout(r, 8000))])
     this.origin = computeOrigin(bot.entity.position, bot.game)
     this.send(P.ident(CFG.serverName, CFG.motd))
@@ -313,17 +321,16 @@ class Session {
     const b = this.bot
     const hp = Math.max(0, Math.ceil(b.health ?? 0)); const food = Math.max(0, Math.round(b.food ?? 0))
     const bar = (v, c) => { const f = Math.min(10, Math.round(v / 2)); return `&8I${c}${'o'.repeat(f)}&8${'o'.repeat(10 - f)}I` }
-    return `${bar(hp, '&c')} &f${hp} hp ${bar(food, '&6')} &f${food} eat`
+    return `${bar(hp, '&c')} &f${hp} hp ${bar(food, '&6')} &f${food} food`
   }
 
+  /** HP и еда рисуются в HUD справа сверху; здесь только .status в чат и очистка надписи над хотбаром. */
   sendStatus (force, chat) {
     if (!this.ready || !this.bot) return
-    if (!chat && Date.now() < (this.actionUntil || 0)) return // не затираем actionbar сервера
-    const t = this.statusText()
-    if (!force && t === this.lastStatus) return
-    this.lastStatus = t
-    if (this.exts.has('MessageTypes')) this.send(CPE.message(t, 100))
-    else if (chat) this.sendChat(t)
+    if (chat) return this.sendChat(this.statusText())
+    if (this.lastStatus !== null || Date.now() < (this.actionUntil || 0)) return
+    this.lastStatus = '' // временная надпись отжила своё - стираем
+    if (this.exts.has('MessageTypes')) this.send(CPE.message('', 100))
   }
 
   /* --- погода (CPE EnvWeatherType): дождь/гроза -> дождь --- */
@@ -348,25 +355,57 @@ class Session {
     }
   }
 
-  /** Один чанк за тик. Ждём, если идёт загрузка уровня или клиент не успевает принимать. */
+  /**
+   * Порядок догрузки: 1) земля прямо под игроком, 2) слой на высоте игрока в новых чанках
+   * (ближние первыми), 3) остальная высота.
+   */
   sendNextChunk () {
     if (!this.ready || this.loading || this.sock.writableLength > 512 * 1024) return
-    const me = this.bot.entity.position // чанк под игроком - вне очереди
-    const mine = `${Math.floor(me.x) >> 4},${Math.floor(me.z) >> 4}`
-    const key = this.chunkQueue.has(mine) ? mine : this.chunkQueue.values().next().value
+    const me = this.bot.entity.position
+    const around = diffAround(this.bot.world, this.origin, this.map, this.grid, me)
+    if (around.length) {
+      this.sendChanges(around)
+      this.liftPlayer(Math.floor(me.x) >> 4, Math.floor(me.z) >> 4)
+    }
+
+    const nearest = keys => {
+      let best; let bestD = Infinity
+      for (const k of keys) {
+        const [cx, cz] = k.split(',').map(Number)
+        const d = (cx * 16 + 8 - me.x) ** 2 + (cz * 16 + 8 - me.z) ** 2
+        if (d < bestD) { bestD = d; best = k }
+      }
+      return best
+    }
+    const feet = Math.floor(me.y) - this.origin.y
+    for (let n = 0; n < 3 && this.fresh.size; n++) {
+      const key = nearest(this.fresh)
+      this.fresh.delete(key)
+      this.chunkQueue.add(key) // низ и верх дошлём позже
+      this.sendColumn(key, feet - 6, feet + 10)
+    }
+    if (this.fresh.size) return
+    const key = nearest(this.chunkQueue)
     if (key === undefined) return
     this.chunkQueue.delete(key)
-    this.fresh.delete(key)
+    this.sendColumn(key)
+  }
+
+  sendColumn (key, y0, y1) {
     const [cx, cz] = key.split(',').map(Number)
-    while (this.blockQueue.length) this.flushBlocks() // старые изменения уходят раньше новых
-    const changes = diffColumn(this.bot.world, this.origin, this.map, this.grid, cx, cz)
+    const changes = diffColumn(this.bot.world, this.origin, this.map, this.grid, cx, cz, y0, y1)
     if (!changes.length) return
+    this.sendChanges(changes)
+    this.liftPlayer(cx, cz)
+  }
+
+  sendChanges (changes) {
+    while (this.blockQueue.length) this.flushBlocks() // старые изменения уходят раньше новых
     if (this.exts.has('BulkBlockUpdate')) {
       for (let i = 0; i < changes.length; i += 256) this.send(CPE.bulkBlockUpdate(changes.slice(i, i + 256).map(c => ({ ...c, block: this.wire(c.block) })), this.wide))
     } else {
       for (const c of changes) this.setBlock(c.x, c.y, c.z, c.block)
     }
-    this.liftPlayer(cx, cz)
   }
 
   /** Если под игроком прогрузилась земля и он оказался внутри блока, поднимаем его. */
@@ -440,6 +479,7 @@ class Session {
     })
     bot.on('forcedMove', () => {
       if (!this.ready) return
+      this.peakY = null // телепорт - не падение
       if (this.outsideWindow(bot.entity.position)) return this.reload()
       const e = bot.entity
       const px = e.position.x - this.origin.x; const pz = e.position.z - this.origin.z
@@ -452,17 +492,17 @@ class Session {
     bot.on('health', () => this.sendStatus())
     bot.on('weatherUpdate', () => this.sendWeather())
     for (const ev of ['playerJoined', 'playerLeft', 'playerUpdated']) bot.on(ev, () => this.syncTab())
+    // objectData падающего блока mineflayer не сохраняет
+    bot._client.on('spawn_entity', p => { const e = bot.entities[p.entityId]; if (e) { e.objectData = p.objectData; if (e.name === 'falling_block') { this.forgetEntity(e.id); this.trackEntity(e) } } })
+    this.moveTimer = setInterval(() => this.moveEntities(), 50)
     bot.on('entitySpawn', e => this.trackEntity(e))
     bot.on('entityMoved', e => this.trackEntity(e))
     bot.on('entityUpdate', e => { if (e.name === 'item' && !this.ents.has(e.id)) this.trackEntity(e) })
     bot.on('entityGone', e => {
-      const cid = this.ents.get(e.id)
-      if (cid === undefined) return
-      this.ents.delete(e.id); this.lastEnt.delete(e.id)
-      this.send(P.despawn(cid))
+      this.forgetEntity(e.id)
     })
     bot.on('death', () => {
-      this.sendChat('&cVy pogibli. Respawn...')
+      this.sendChat('&cYou died. Respawning...')
       setTimeout(() => { try { bot.respawn() } catch {} }, 1200)
     })
     if (CFG.autoDefend) this.defendTimer = setInterval(() => this.autoDefend(), 500)
@@ -485,12 +525,24 @@ class Session {
     return y
   }
 
-  /** Выпавший предмет -> маленький блок (ChangeModel: "id блока|масштаб"). Данные предмета приходят чуть позже спавна. */
-  dropModel (e) {
-    try {
-      const item = e.getDroppedItem?.()
-      return item ? `${this.wire(this.itemClassic(item))}|0.4` : null
-    } catch { return null }
+  /** Выпавший предмет или снаряд -> маленький блок (ChangeModel: "id блока|масштаб"). */
+  objectModel (e) {
+    let name; let fallback; let scale = 0.4
+    if (e.name === 'item') { // данные предмета приходят чуть позже спавна
+      try { name = e.getDroppedItem?.()?.name } catch {}
+      if (!name) return null
+      fallback = name
+    } else {
+      const o = objectOf(e.name)
+      if (!o) return null
+      ;({ item: name, block: fallback, scale } = o)
+      if (e.name === 'falling_block') { // какой именно блок падает
+        const b = this.br.mcData.blocksByStateId[e.objectData]
+        if (b) return `${this.wire(this.map[e.objectData])}|1`
+      }
+    }
+    const id = this.map.items?.get(name) ?? (this.itemId(name) || this.itemClassic({ name: fallback }))
+    return `${this.wire(id)}|${scale}`
   }
 
   /**
@@ -502,34 +554,80 @@ class Session {
     else this.send(P.spawn(id, name, x, y, z, yaw, 0))
   }
 
-  /* --- другие игроки --- */
+  /* --- другие игроки, мобы, предметы --- */
   trackEntity (e) {
     if (!this.ready && !this.loading) return
     if (!e || e === this.bot.entity) return
     const isP = e.type === 'player' && !!e.username
-    const model = isP ? null : e.name === 'item' ? this.dropModel(e) : MOBS[e.name]
-    if (!isP && (!model || !this.exts.has('ChangeModel'))) return
-    const o = this.origin
-    const x = e.position.x - o.x; const y = e.position.y - o.y; const z = e.position.z - o.z
-    const inside = x >= 0 && y >= 0 && z >= 0 && x < SX && y < SY && z < SZ
     let cid = this.ents.get(e.id)
-    if (!inside) {
-      if (cid !== undefined) { this.ents.delete(e.id); this.send(P.despawn(cid)) }
-      return
-    }
-    if (cid === undefined) {
-      const used = new Set(this.ents.values())
-      for (cid = 0; cid < 127 && used.has(cid); cid++);
-      if (cid >= (isP ? 127 : MAX_MOBS_ID)) return
-      this.ents.set(e.id, cid)
-      if (isP) this.spawnPlayer(cid, e.username, x, y + EYE, z, yawByte(e.yaw))
-      else { this.send(CPE.spawnEntity(cid, x, y + EYE, z, yawByte(e.yaw))); this.send(CPE.model(cid, model)) }
-      return
-    }
+    if (!this.inWindow(e.position)) return this.forgetEntity(e.id)
+    if (cid !== undefined) return // позицию плавно ведёт moveEntities()
+    const mob = isP ? null : MOBS[e.name]
+    const model = isP ? null : mob || this.objectModel(e)
+    if (!isP && (!model || !this.exts.has('ChangeModel'))) return
+    if (!isP && !mob && this.objects.size >= MAX_OBJECTS) return
+    const used = new Set(this.ents.values())
+    for (cid = 0; cid < 127 && used.has(cid); cid++);
+    if (cid >= (isP ? 127 : MAX_MOBS_ID)) return
+    this.ents.set(e.id, cid)
+    if (!isP && !mob) this.objects.add(e.id)
+    const o = this.origin; const p = e.position
+    const x = p.x - o.x; const y = p.y - o.y + EYE; const z = p.z - o.z
+    if (isP) this.spawnPlayer(cid, e.username, x, y, z, yawByte(e.yaw))
+    else { this.send(CPE.spawnEntity(cid, x, y, z, yawByte(e.yaw))); this.send(CPE.model(cid, model)) }
+  }
+
+  inWindow (p) {
+    const o = this.origin
+    const x = p.x - o.x; const y = p.y - o.y; const z = p.z - o.z
+    return x >= 0 && y >= 0 && z >= 0 && x < SX && y < SY && z < SZ
+  }
+
+  forgetEntity (id) {
+    const cid = this.ents.get(id)
+    if (cid === undefined) return
+    this.ents.delete(id); this.motion.delete(id); this.objects.delete(id)
+    this.send(P.despawn(cid))
+  }
+
+  clearEntities () { this.ents.clear(); this.motion.clear(); this.objects.clear() }
+
+  /**
+   * 20 раз в секунду: Paper присылает позиции редко (мобы - раз в 3 тика, стрелы - ещё реже),
+   * поэтому между ними двигаем сущность по отрезку, а снаряды - по их скорости.
+   */
+  moveEntities () {
+    if (!this.ready || this.loading) return
     const now = Date.now()
-    if (now - (this.lastEnt.get(e.id) || 0) < 60) return
-    this.lastEnt.set(e.id, now)
-    this.send(P.teleport(cid, x, y + EYE, z, yawByte(e.yaw), 0))
+    for (const [id, cid] of this.ents) {
+      const e = this.bot.entities[id]
+      if (!e) continue
+      const p = e.position
+      let m = this.motion.get(id)
+      if (!m) this.motion.set(id, m = { from: p.clone(), to: p.clone(), cur: p.clone(), t: now, dur: 150, sent: '' })
+      if (!m.to.equals(p)) {
+        m.from = m.cur.clone()
+        m.dur = Math.max(50, Math.min(200, now - m.t))
+        m.to = p.clone(); m.t = now
+      }
+      const k = Math.min(1, (now - m.t) / m.dur)
+      let next = m.from.plus(m.to.minus(m.from).scaled(k))
+      const g = objectOf(e.name)?.gravity
+      const v = e.velocity
+      if (g !== undefined && v && k === 1) {
+        const n = Math.min(20, (now - m.t - m.dur) / 50) // тиков без новостей от сервера
+        const guess = m.to.offset(v.x * n, v.y * n - g * n * n / 2, v.z * n)
+        next = this.bot.blockAt(guess)?.boundingBox === 'block' ? m.cur : guess // в стену не улетаем
+      }
+      m.cur = next
+      if (!this.inWindow(next)) continue
+      const o = this.origin
+      const b = P.teleport(cid, next.x - o.x, next.y - o.y + EYE, next.z - o.z, yawByte(e.yaw), 0)
+      const key = b.toString('latin1')
+      if (key === m.sent) continue
+      m.sent = key
+      this.send(b)
+    }
   }
 
   /* --- бой и слоты --- */
@@ -558,29 +656,34 @@ class Session {
     if (!this.ready || this.loading) return
     const c = CPE.readPlayerClick(p)
     if (!c.pressed) return
-    if (c.button === 1 && c.targetId === 255) return this.useBlock(c)
+    if (c.button === 1) { // ПКМ: дверь/табличка важнее, иначе надеваем броню из руки
+      if (c.targetId === 255 && this.useBlock(c)) return
+      items.wearHeld(this)
+      return
+    }
     if (c.button !== 0 || c.targetId === 255) return
     const ent = this.entityByClassicId(c.targetId)
-    if (ent && ent.name !== 'item') this.attackEntity(ent) // за удар по предмету Paper кикает
+    if (ent && !this.objects.has(ent.id)) this.attackEntity(ent) // за удар по предмету или стреле Paper кикает
   }
 
-  /** ПКМ по двери, люку или калитке -> открыть/закрыть на сервере. */
+  /** ПКМ по двери, люку или калитке -> открыть/закрыть на сервере. true = клик обработан. */
   useBlock (c) {
     if (c.x >= SX || c.y >= SY || c.z >= SZ) return // клик не по блоку
     const o = this.origin
     const pos = new Vec3(o.x + c.x, o.y + c.y, o.z + c.z)
     const block = this.bot.blockAt(pos)
-    if (block && /_sign$/.test(block.name)) return this.readSign(block)
+    if (block && /_sign$/.test(block.name)) { this.readSign(block); return true }
     if (!block || !/_(door|trapdoor|fence_gate)$/.test(block.name)) return
     this.usedAt = Date.now() // ClassiCube следом может попытаться поставить блок: не даём
     const key = String(pos)
-    if (this.lastUse?.key === key && this.usedAt - this.lastUse.time < 300) return
+    if (this.lastUse?.key === key && this.usedAt - this.lastUse.time < 300) return true
     this.lastUse = { key, time: this.usedAt }
-    if (block.name.startsWith('iron_')) return this.sendChat('&cIron door: nuzhen redstone')
+    if (block.name.startsWith('iron_')) { this.sendChat('&cIron door: needs redstone'); return true }
     // грань ClassiCube: -x, +x, -z, +z, -y, +y
     const face = [[-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1], [0, -1, 0], [0, 1, 0]][c.face] || [0, 1, 0]
     console.log(`[${this.name}] открываю ${block.name} ${pos}`)
     this.bot.activateBlock(block, new Vec3(...face)).catch(e => console.error(`[${this.name}] дверь:`, e.stack || e.message))
+    return true
   }
 
   attackEntity (ent) {
@@ -622,7 +725,7 @@ class Session {
     this.held = null
     if (!this.ready || !this.bot || this.hotIndex > 8) return
     this.bot.setQuickBarSlot(this.hotIndex)
-    this.sendChat(`&7[slot ${this.hotIndex + 1}] &f${this.bot.inventory.slots[36 + this.hotIndex]?.name || 'pusto'}`)
+    this.sendChat(this.slotText(this.hotIndex))
   }
 
   /** Блок в руке изменился: берём тот же на сервере, при выборе из меню B перекладываем предмет. */
@@ -682,22 +785,30 @@ class Session {
   readSign (block) {
     this.usedAt = Date.now() // чтобы клиент не поставил блок на табличку
     const lines = block.getSignText().join('\n').split('\n').filter(t => t.trim())
-    if (!lines.length) return this.sendChat('&7Tablichka pustaja')
-    this.sendChat('&e--- Tablichka ---')
+    if (!lines.length) return this.sendChat('&7The sign is empty')
+    this.sendChat('&e--- Sign ---')
     for (const line of lines) this.sendChat(line)
+  }
+
+  /** "[slot 3] iron_pickaxe x1 200/250" */
+  slotText (i) {
+    const item = this.bot?.inventory?.slots[36 + i]
+    return `&7[slot ${i + 1}] &f${items.describe(item)}`
   }
 
   /** Выбрать слот Paper из Classic-чата: !slot 1..9. */
   selectSlot (n) {
     if (!(n >= 0 && n < 9) || !this.bot) return false
     try { this.bot.setQuickBarSlot(n) } catch { return false }
-    this.sendChat(`&aSlot ${n + 1}: ${this.bot.inventory.slots[36 + n]?.name || 'pusto'}`)
+    this.sendChat(this.slotText(n))
     return true
   }
 
   showSlot () {
     const i = this.bot?.quickBarSlot ?? 0
-    this.sendChat(`&eSlot ${i + 1}: ${this.bot?.inventory?.slots[36 + i]?.name || 'pusto'}`)
+    this.sendChat(this.slotText(i))
+    const off = this.bot?.inventory?.slots[items.OFFHAND]
+    if (off) this.sendChat(`&7[off] &f${items.describe(off)}`)
   }
 
   /* --- Classic -> Paper --- */
@@ -735,10 +846,18 @@ class Session {
       const grid = buildLevelRaw(this.bot.world, next, this.map)
       const out = []; let batch = []; let count = 0
       const flush = () => { if (batch.length) out.push(CPE.bulkBlockUpdate(batch, this.wide)); batch = [] }
+      const me = this.bot.entity.position
+      const mx = me.x - next.x; const my = me.y - next.y; const mz = me.z - next.z
+      const near = []; const far = []
       for (let i = 0; i < grid.length; i++) {
         const block = this.wire(grid[i])
         if (block === this.wire(this.grid[i])) continue
-        batch.push({ index: i, block }); count++
+        const x = i % SX; const z = Math.floor(i / SX) % SZ; const y = Math.floor(i / (SX * SZ))
+        const close = y >= my - 6 && y <= my + 10 && Math.abs(x - mx) < 24 && Math.abs(z - mz) < 24
+        ;(close ? near : far).push({ index: i, block })
+      }
+      for (const c of near.concat(far)) {
+        batch.push(c); count++
         if (batch.length === 256) flush()
       }
       flush()
@@ -750,15 +869,20 @@ class Session {
       tp.writeInt16BE((old.y - next.y) * 32, 5)
       tp.writeInt16BE((old.z - next.z) * 32, 7)
       this.pingId = ((this.pingId || 0) + 1) & 0xffff
-      const answered = new Promise(resolve => { this.pong = resolve; setTimeout(resolve, 8000) })
+      const answered = new Promise(resolve => { const done = () => { this.prevOrigin = null; this.pong = null; clearTimeout(timer); resolve() }
+        const timer = setTimeout(done, 8000)
+        this.pong = done
+      })
       out.push(tp, CPE.twoWayPing(this.pingId))
 
+      this.prevOrigin = old
       this.origin = next
       this.grid = grid
+      this.fresh.clear() // всё загруженное уже в grid, иначе holdTick дёрнет игрока
       this.lastY = this.bot.entity.position.y
       this.send(Buffer.concat(out))
       for (const cid of this.ents.values()) this.send(P.despawn(cid))
-      this.ents.clear(); this.lastEnt.clear()
+      this.clearEntities()
       for (const ent of Object.values(this.bot.entities || {})) this.trackEntity(ent)
       console.log(`[${this.name}] окно мира сдвинуто без перезагрузки: ${count} блоков`)
 
@@ -768,6 +892,7 @@ class Session {
     } catch (e) {
       console.error('shift', e)
     } finally {
+      this.prevOrigin = null
       this.lastReload = Date.now()
       this.shifting = false
       this.loading = false
@@ -782,18 +907,19 @@ class Session {
       try {
         await Promise.race([this.bot.waitForChunksToLoad(), new Promise(r => setTimeout(r, 4000))])
         this.origin = computeOrigin(this.bot.entity.position, this.bot.game)
-        this.ents.clear(); this.lastEnt.clear()
+        for (const cid of this.ents.values()) this.send(P.despawn(cid))
+        this.clearEntities()
         await this.sendLevel()
       } catch (e) { console.error('reload', e); this.loading = false }
     })()
   }
 
   onMove (p) {
-    if (!this.ready || this.loading) return
+    if (!this.ready || (this.loading && !this.shifting)) return // при сдвиге окна позицию берём
     if (this.exts.has('HeldBlock')) this.onHeld(this.wide ? p.readUInt16BE(1) : p[1])
     if (this.hold && Date.now() - this.hold.since < 10000) return // пока держим, позицию клиента не берём
     if (this.hold && Date.now() - this.lastPacket > 2500) return
-    const o = this.origin; const e = this.bot.entity
+    const o = this.prevOrigin || this.origin; const e = this.bot.entity // до pong клиент в старых координатах
     const w = this.wide ? 1 : 0 // при ExtendedBlocks поле id игрока занимает 2 байта
     const x = o.x + p.readInt16BE(2 + w) / 32
     const y = o.y + p.readInt16BE(4 + w) / 32 - EYE
@@ -802,6 +928,11 @@ class Session {
     pushOut(this.bot, e.position) //  не даём Paper откатывать игрока из-за разницы хитбоксов
     e.onGround = Math.abs(e.position.y - this.lastY) < 0.001
     this.lastY = e.position.y
+    if (!e.onGround) this.peakY = Math.max(this.peakY ?? e.position.y, e.position.y)
+    else {
+      if (this.peakY !== null && this.peakY - e.position.y >= 1) this.fx?.landing(e.position)
+      this.peakY = e.position.y
+    }
     e.yaw = (p[8 + w] * 360 / 256 + 180) * Math.PI / 180 // гипотеза: углы Classic = Notchian
     e.pitch = -((p[9 + w] > 127 ? p[9 + w] - 256 : p[9 + w]) * 360 / 256) * Math.PI / 180
     if (this.outsideWindow(e.position)) this.reload()
@@ -899,11 +1030,14 @@ class Session {
       if (time > 0) this.digging = { pos, cancel: () => finish('cancel') }
       dig(0) // начал ломать
       bot.swingArm()
-      if (time === 0) return void await wait(1000)
+      if (time === 0) {
+        if (await wait(1000)) this.fx?.blockBreak(pos, b.stateId)
+        return
+      }
       const started = Date.now()
       const swing = setInterval(() => {
         bot.swingArm()
-        note(`&eLomayu ${Math.min(99, Math.floor((Date.now() - started) * 100 / time))}%`)
+        note(`&eBreaking ${Math.min(99, Math.floor((Date.now() - started) * 100 / time))}%`)
       }, 250)
       const reply = await wait(time + 50)
       clearInterval(swing)
@@ -913,8 +1047,9 @@ class Session {
         // при низком TPS сервер доламывает позже, поэтому ждём с запасом
         const late = await wait(Math.max(1500, time / 2))
         if (late === 'cancel') return log('прерван кликом по другому блоку')
-        if (!late) { note('&cServer ne dal slomat blok'); return log('СЕРВЕР НЕ СЛОМАЛ (спавн-защита, приват, плагин?)') }
+        if (!late) { note('&cServer did not let you break the block'); return log('СЕРВЕР НЕ СЛОМАЛ (спавн-защита, приват, плагин?)') }
       }
+      this.fx?.blockBreak(pos, b.stateId)
       log('сломан')
     } finally {
       this.digging = null
